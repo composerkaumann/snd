@@ -8,6 +8,10 @@ struct AudioOutput {
 }
 
 enum AudioOutputs {
+    static func selectedIndex(in outputs: [AudioOutput], preferredUID: String?, current: AudioDeviceID?) -> Int? {
+        outputs.firstIndex { $0.uid == preferredUID } ?? outputs.firstIndex { $0.id == current }
+    }
+
     private static let system = AudioObjectID(kAudioObjectSystemObject)
 
     static func list() throws -> [AudioOutput] {
@@ -48,9 +52,21 @@ enum AudioOutputs {
         let selectors = [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultOutputDevice]
         let registered = selectors.filter { selector in
             var address = property(selector)
-            return AudioObjectAddPropertyListenerBlock(system, &address, .main, listener) == noErr
+            let status = AudioObjectAddPropertyListenerBlock(system, &address, .main, listener)
+            if status != noErr {
+                NSLog("Core Audio listener %u failed (%d)", selector, status)
+            }
+            return status == noErr
+        }
+        // Keep the picker up to date even if Core Audio rejects a subscription.
+        let fallback: Task<Void, Never>? = registered.count == selectors.count ? nil : Task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                await update()
+            }
         }
         return {
+            fallback?.cancel()
             for selector in registered {
                 var address = property(selector)
                 AudioObjectRemovePropertyListenerBlock(system, &address, .main, listener)
@@ -80,14 +96,27 @@ enum AudioOutputs {
         var address = property(kAudioHardwarePropertyDefaultOutputDevice)
         var id = output.id
         let size = UInt32(MemoryLayout.size(ofValue: id))
+        // Both callers run this synchronous wait outside the AppKit event loop.
+        let signal = DispatchSemaphore(value: 0)
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        let listener: AudioObjectPropertyListenerBlock = { _, _ in signal.signal() }
+        try check(AudioObjectAddPropertyListenerBlock(system, &address, queue, listener))
+        defer { AudioObjectRemovePropertyListenerBlock(system, &address, queue, listener) }
         try check(AudioObjectSetPropertyData(system, &address, 0, nil, size, &id))
-        // Core Audio may publish the new default after the setter returns.
-        let deadline = ContinuousClock.now + .seconds(2)
-        while try current() != id, ContinuousClock.now < deadline {
-            Thread.sleep(forTimeInterval: 0.025)
-        }
-        guard try current() == id else { throw AudioError.selectionFailed }
+        try confirmSelection(matches: { try current() == id }, wait: { signal.wait(timeout: $0) })
         return true
+    }
+
+    static func confirmSelection(
+        matches: () throws -> Bool, wait: (DispatchTime) -> DispatchTimeoutResult
+    ) throws {
+        let deadline = DispatchTime.now() + .seconds(2)
+        while try !matches() {
+            if DispatchTime.now() >= deadline || wait(deadline) == .timedOut {
+                guard try matches() else { throw AudioError.selectionFailed }
+                return
+            }
+        }
     }
 
     private static func isSelectable(_ id: AudioDeviceID) -> Bool {

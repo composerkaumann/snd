@@ -23,6 +23,9 @@ private final class Picker: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private var stopObserving: (() -> Void)?
     private var keyMonitor: Any?
     private var isFinishingSelection = false
+    private var selectionGeneration = 0
+    private var preferredUID: String?
+    private var refreshing = false
 
     func installMenu(on app: NSApplication) {
         let menuBar = NSMenu()
@@ -194,11 +197,12 @@ private final class Picker: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func reloadOutputs(message: String? = nil) {
-        let row = table.selectedRow
-        let selectedUID = outputs.indices.contains(row) ? outputs[row].uid : nil
+        refreshing = true
+        defer { refreshing = false }
         do {
             outputs = try AudioOutputs.list()
             current = try? AudioOutputs.current()
+            if !outputs.contains(where: { $0.uid == preferredUID }) { preferredUID = nil }
             let lastShortcut = min(outputs.count, 9)
             let keys = lastShortcut == 1 ? "1" : "1–\(lastShortcut)"
             let hint = SndLanguage.text("↑/↓ then Return or %@ to select · Esc to close", keys)
@@ -208,10 +212,15 @@ private final class Picker: NSObject, NSApplicationDelegate, NSWindowDelegate,
             footer.stringValue = error.localizedDescription
         }
         table.reloadData()
-        if let index = outputs.firstIndex(where: { $0.uid == selectedUID })
-            ?? outputs.firstIndex(where: { $0.id == current }) {
+        if let index = AudioOutputs.selectedIndex(in: outputs, preferredUID: preferredUID, current: current) {
             table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
         }
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !refreshing else { return }
+        let row = table.selectedRow
+        preferredUID = outputs.indices.contains(row) ? outputs[row].uid : nil
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int {
@@ -284,6 +293,8 @@ private final class Picker: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func select(_ output: AudioOutput) {
         guard !isFinishingSelection else { return }
+        selectionGeneration += 1
+        let generation = selectionGeneration
         isFinishingSelection = true
         Task {
             do {
@@ -291,8 +302,11 @@ private final class Picker: NSObject, NSApplicationDelegate, NSWindowDelegate,
                     try AudioOutputs.select(output)
                 }.value
                 let message = SndLanguage.outputConfirmation(for: output.name, changed: changed)
-                await postOutputNotification(message)
-                NSApp.terminate(nil)
+                isFinishingSelection = false
+                preferredUID = nil
+                reloadOutputs(message: message)
+                await postOutputNotification(message, generation: generation)
+                if generation == selectionGeneration { NSApp.terminate(nil) }
             } catch {
                 isFinishingSelection = false
                 reloadOutputs(message: error.localizedDescription)
@@ -300,10 +314,11 @@ private final class Picker: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
     }
 
-    private func postOutputNotification(_ message: String) async {
+    private func postOutputNotification(_ message: String, generation: Int) async {
         let center = UNUserNotificationCenter.current()
         do {
             guard try await center.requestAuthorization(options: [.alert]) else { return }
+            guard generation == selectionGeneration else { return }
             let content = UNMutableNotificationContent()
             content.title = "Snd"
             content.body = message

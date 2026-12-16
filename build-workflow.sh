@@ -10,7 +10,7 @@ trap 'rm -rf "$build_dir"' EXIT
 
 xcodebuild -quiet -project "$project_dir/Snd.xcodeproj" -scheme Snd \
     -configuration Release -destination 'generic/platform=macOS' \
-    -derivedDataPath "$build_dir/DerivedData" ARCHS="arm64 x86_64" build
+    -derivedDataPath "$build_dir/DerivedData" build
 
 mkdir "$build_dir/workflow"
 cp "$project_dir/Alfred/info.plist" "$build_dir/workflow/info.plist"

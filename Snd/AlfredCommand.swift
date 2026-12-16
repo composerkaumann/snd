@@ -46,6 +46,13 @@ enum AlfredCommand {
         }
     }
 
+    static func displayName(for output: AudioOutput, group: [AudioOutput]) -> String {
+        guard group.count > 1, let index = group.firstIndex(where: { $0.uid == output.uid }) else {
+            return output.name
+        }
+        return "\(output.name) (\((index + 1).formatted()))"
+    }
+
     private static func results(matching prefix: String) throws -> [Item] {
         if prefix.isEmpty {
             return [Item(title: SndLanguage.text("Open the sound output picker"),
@@ -65,9 +72,8 @@ enum AlfredCommand {
         let groups = Dictionary(grouping: matches, by: \.name)
         return matches.map { output in
             let subtitle = output.id == current ? SndLanguage.text("In Use") : SndLanguage.text("Select sound output")
-            let duplicate = (groups[output.name]?.count ?? 0) > 1
-            return Item(title: output.name, subtitle: duplicate ? "\(subtitle) · \(output.uid)" : subtitle,
-                 arg: ["select", output.uid])
+            let title = displayName(for: output, group: groups[output.name] ?? [])
+            return Item(title: title, subtitle: subtitle, arg: ["select", output.uid])
         }
     }
 
