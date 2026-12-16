@@ -11,6 +11,10 @@ enum AudioOutputs {
     private static let system = AudioObjectID(kAudioObjectSystemObject)
 
     static func list() throws -> [AudioOutput] {
+        try list(retries: 2)
+    }
+
+    private static func list(retries: Int) throws -> [AudioOutput] {
         var address = property(kAudioHardwarePropertyDevices)
         var size: UInt32 = 0
         try check(AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size))
@@ -19,6 +23,9 @@ enum AudioOutputs {
         var ids = [AudioDeviceID](repeating: 0, count: Int(size / idSize))
         let status = ids.withUnsafeMutableBufferPointer { buffer in
             AudioObjectGetPropertyData(system, &address, 0, nil, &size, buffer.baseAddress!)
+        }
+        if status == kAudioHardwareBadPropertySizeError, retries > 0 {
+            return try list(retries: retries - 1)
         }
         try check(status)
 
@@ -31,6 +38,23 @@ enum AudioOutputs {
         }.sorted { left, right in
             let order = left.name.localizedStandardCompare(right.name)
             return order == .orderedSame ? left.uid < right.uid : order == .orderedAscending
+        }
+    }
+
+    static func observeChanges(_ update: @escaping @MainActor @Sendable () -> Void) -> () -> Void {
+        let listener: AudioObjectPropertyListenerBlock = { _, _ in
+            Task { @MainActor in update() }
+        }
+        let selectors = [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultOutputDevice]
+        let registered = selectors.filter { selector in
+            var address = property(selector)
+            return AudioObjectAddPropertyListenerBlock(system, &address, .main, listener) == noErr
+        }
+        return {
+            for selector in registered {
+                var address = property(selector)
+                AudioObjectRemovePropertyListenerBlock(system, &address, .main, listener)
+            }
         }
     }
 
@@ -57,6 +81,11 @@ enum AudioOutputs {
         var id = output.id
         let size = UInt32(MemoryLayout.size(ofValue: id))
         try check(AudioObjectSetPropertyData(system, &address, 0, nil, size, &id))
+        // Core Audio may publish the new default after the setter returns.
+        let deadline = ContinuousClock.now + .seconds(2)
+        while try current() != id, ContinuousClock.now < deadline {
+            Thread.sleep(forTimeInterval: 0.025)
+        }
         guard try current() == id else { throw AudioError.selectionFailed }
         return true
     }

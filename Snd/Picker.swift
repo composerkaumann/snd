@@ -20,6 +20,7 @@ private final class Picker: NSObject, NSApplicationDelegate, NSWindowDelegate,
     )
     private var outputs: [AudioOutput] = []
     private var current: UInt32?
+    private var stopObserving: (() -> Void)?
     private var keyMonitor: Any?
     private var isFinishingSelection = false
 
@@ -96,6 +97,9 @@ private final class Picker: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         configureWindow()
+        stopObserving = AudioOutputs.observeChanges { [weak self] in
+            self?.reloadOutputs()
+        }
         UNUserNotificationCenter.current().delegate = self
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, NSApp.keyWindow === window else { return event }
@@ -105,6 +109,7 @@ private final class Picker: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        stopObserving?()
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
     }
 
@@ -114,7 +119,10 @@ private final class Picker: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        if window.isVisible { focusWindow() }
+        if window.isVisible {
+            reloadOutputs()
+            focusWindow()
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -186,6 +194,8 @@ private final class Picker: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func reloadOutputs(message: String? = nil) {
+        let row = table.selectedRow
+        let selectedUID = outputs.indices.contains(row) ? outputs[row].uid : nil
         do {
             outputs = try AudioOutputs.list()
             current = try? AudioOutputs.current()
@@ -198,7 +208,8 @@ private final class Picker: NSObject, NSApplicationDelegate, NSWindowDelegate,
             footer.stringValue = error.localizedDescription
         }
         table.reloadData()
-        if let index = outputs.firstIndex(where: { $0.id == current }) {
+        if let index = outputs.firstIndex(where: { $0.uid == selectedUID })
+            ?? outputs.firstIndex(where: { $0.id == current }) {
             table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
         }
     }
@@ -273,17 +284,19 @@ private final class Picker: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func select(_ output: AudioOutput) {
         guard !isFinishingSelection else { return }
-        do {
-            let changed = try AudioOutputs.select(output)
-            let message = SndLanguage.outputConfirmation(for: output.name, changed: changed)
-            isFinishingSelection = true
-            window.orderOut(nil)
-            Task {
+        isFinishingSelection = true
+        Task {
+            do {
+                let changed = try await Task.detached(priority: .userInitiated) {
+                    try AudioOutputs.select(output)
+                }.value
+                let message = SndLanguage.outputConfirmation(for: output.name, changed: changed)
                 await postOutputNotification(message)
                 NSApp.terminate(nil)
+            } catch {
+                isFinishingSelection = false
+                reloadOutputs(message: error.localizedDescription)
             }
-        } catch {
-            reloadOutputs(message: error.localizedDescription)
         }
     }
 
